@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from src.efcfa_amm.dynamics import NestedOUParams, NestedOUSimulator
+from efcfa_amm.dynamics import NestedOUParams, NestedOUSimulator
 
 
 def test_parameter_validation() -> None:
