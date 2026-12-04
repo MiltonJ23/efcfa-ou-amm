@@ -1,0 +1,14 @@
+.venv
+
+# Cache Python & tests
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Jupyter & éditeurs
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
