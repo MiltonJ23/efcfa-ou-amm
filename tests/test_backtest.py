@@ -110,3 +110,28 @@ def test_finite_horizon_mode_and_input_validation() -> None:
         bt_fin.run_on_series(np.array([0.0]), dt=0.01)
     with pytest.raises(ValueError):
         bt_fin.run_on_series(s_series, dt=0.0)
+
+@pytest.mark.parametrize("initial_inventory", [np.nan, np.inf, -np.inf, 15.1, -15.1])
+def test_invalid_initial_inventory_is_rejected_by_both_entry_points(initial_inventory) -> None:
+    backtester = AMMBacktester(_build_policy())
+    for run in (backtester.run_on_series, backtester.compare_on_series):
+        with pytest.raises(ValueError, match="initial_inventory"):
+            run(np.array([0.01, 0.01]), dt=1 / 365, initial_inventory=initial_inventory)
+
+
+def test_multiple_fills_in_one_interval_from_inventory_limit() -> None:
+    policy = _build_policy()
+    backtester = AMMBacktester(policy)
+    limit = policy.qp.max_inventory
+    s = np.full(2, 0.01)
+    result = backtester.run_on_series(
+        s, dt=0.1, strategy="fixed_spread", initial_inventory=limit,
+        uniform_draws=(np.array([0.0]), np.array([0.0])),
+    )
+
+    assert result.inventory_path[0] == limit
+    assert result.n_buys > 1 and result.n_sells > 1
+    assert result.inventory_path[-1] == limit + result.n_buys - result.n_sells
+    assert result.n_sells >= result.n_buys
+    assert result.max_abs_inventory == limit
+    assert result.final_pnl == pytest.approx(result.n_trades * backtester.fixed_half_spread)

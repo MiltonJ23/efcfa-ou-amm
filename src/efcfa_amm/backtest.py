@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import exp, inf, isfinite, log, log1p
 from typing import Literal
 import numpy as np
 
@@ -85,24 +86,13 @@ class MonteCarloComparison:
         return "\n".join(rows)
 
 
-def _safe_arrival_prob(
-    delta: float,
-    arrival_rate: float,
-    kappa_intensity: float,
-    dt: float,
-) -> float:
-    """Calcule 1 - exp(-A * exp(-k * delta) * dt) sans risque d'overflow."""
-    if not np.isfinite(delta):
-        return 0.0
-    exponent = -kappa_intensity * delta
-    if exponent > 50.0:
-        return 1.0
-    lam_dt = arrival_rate * float(np.exp(exponent)) * dt
-    if lam_dt > 50.0:
-        return 1.0
-    if lam_dt <= 0.0:
-        return 0.0
-    return float(-np.expm1(-lam_dt))
+def _log_arrival_wait(draw: float, delta: float, log_rate: float, kappa: float) -> float:
+    """Log of an exponential waiting time at intensity A * exp(-kappa * delta)."""
+    if not isfinite(delta) or draw >= 1.0:
+        return inf
+    if draw == 0.0:
+        return -inf
+    return log(-log1p(-draw)) - log_rate + kappa * delta
 
 
 def _compute_max_drawdown(wealth_path: np.ndarray) -> float:
@@ -155,6 +145,12 @@ class AMMBacktester:
             a_q_arr[t], b_s_arr[t], b_u_arr[t] = self.policy.coefficients(tau)
         return a_q_arr, b_s_arr, b_u_arr
 
+    def _validate_initial_inventory(self, initial_inventory: float) -> float:
+        q = float(initial_inventory)
+        if not isfinite(q) or abs(q) > self.policy.qp.max_inventory:
+            raise ValueError("initial_inventory must be finite and within max_inventory bounds")
+        return q
+
     def run_on_series(
         self,
         s_series: np.ndarray,
@@ -165,12 +161,17 @@ class AMMBacktester:
         u_hat_override: np.ndarray | None = None,
         uniform_draws: tuple[np.ndarray, np.ndarray] | None = None,
     ) -> BacktestResult:
-        """Exécute une stratégie AMM sur une série observée S_t (données réelles ou simulées)."""
+        """Backtest with causal quotes and exponential arrival clocks.
+
+        An optional uniform_draws pair supplies the first race in each interval;
+        seed controls subsequent races. Quotes are refreshed after each fill.
+        """
+        q = self._validate_initial_inventory(initial_inventory)
         s = np.asarray(s_series, dtype=np.float64)
         if s.ndim != 1 or len(s) < 2:
             raise ValueError("s_series doit être un vecteur 1D d'au moins 2 points.")
-        if dt <= 0.0:
-            raise ValueError(f"dt doit être > 0 (reçu: {dt}).")
+        if not isfinite(dt) or dt <= 0.0:
+            raise ValueError(f"dt must be finite and positive (received {dt}).")
         if strategy not in ALL_STRATEGIES:
             raise ValueError(f"Stratégie inconnue : {strategy}. Attendu : {ALL_STRATEGIES}.")
 
@@ -187,8 +188,9 @@ class AMMBacktester:
         else:
             u_hat = np.zeros_like(s)
 
+        first_seed, continuation_seed = np.random.SeedSequence(seed).spawn(2)
         if uniform_draws is None:
-            rng = np.random.default_rng(seed)
+            rng = np.random.default_rng(first_seed)
             u_bid = rng.random(n_intervals)
             u_ask = rng.random(n_intervals)
         else:
@@ -196,12 +198,17 @@ class AMMBacktester:
             if len(u_bid) != n_intervals or len(u_ask) != n_intervals:
                 raise ValueError("uniform_draws doit avoir une longueur égale à len(s_series) - 1.")
 
+        # Independent interval streams keep later draws paired across strategies
+        # even if they execute different numbers of fills in an earlier interval.
+        interval_seeds = np.random.default_rng(continuation_seed).integers(
+            0, 2**64, size=n_intervals, dtype=np.uint64
+        )
         a_q_arr, b_s_arr, b_u_arr = self._resolve_riccati_arrays(n_intervals, dt)
 
         qp = self.policy.qp
         z = qp.trade_size
         q_max = qp.max_inventory
-        arr_rate = qp.arrival_rate
+        log_rate = log(qp.arrival_rate)
         k_int = qp.kappa_intensity
         inv_k = 1.0 / k_int
         min_hs = qp.min_half_spread
@@ -212,7 +219,6 @@ class AMMBacktester:
         cash_path = np.empty(n_points, dtype=np.float64)
         wealth_path = np.empty(n_points, dtype=np.float64)
 
-        q = float(initial_inventory)
         # Cash initial calé pour démarrer avec un PnL Mark-to-Market nul à t = 0
         cash = -q * float(s[0])
 
@@ -223,42 +229,57 @@ class AMMBacktester:
         n_buys = 0
         n_sells = 0
 
+        log_dt = log(dt)
         for t in range(n_intervals):
             s_t = float(s[t])
-            bid_active = (q + z) <= (q_max + eps)
-            ask_active = (q - z) >= (-q_max - eps)
+            # Only inventory changes within the interval: hold the observed
+            # state and the time-dependent policy coefficients at their left endpoint.
+            a_q = float(a_q_arr[t]) if strategy != "fixed_spread" else 0.0
+            fair_s = s_t
+            if strategy == "kalman_ou":
+                fair_s -= float(b_s_arr[t]) * s_t + float(b_u_arr[t]) * float(u_hat[t])
+            half_spread = fixed_hs if strategy == "fixed_spread" else max(inv_k + a_q * z, min_hs)
 
-            if strategy == "fixed_spread":
-                reservation_s = s_t
-                half_spread = fixed_hs
-            elif strategy == "naive_as":
-                a_q = float(a_q_arr[t])
-                reservation_s = s_t - 2.0 * a_q * q
-                half_spread = max(inv_k + a_q * z, min_hs)
-            else:  # "kalman_ou"
-                a_q = float(a_q_arr[t])
-                b_s = float(b_s_arr[t])
-                b_u = float(b_u_arr[t])
-                reservation_s = s_t - (2.0 * a_q * q + b_s * s_t + b_u * float(u_hat[t]))
-                half_spread = max(inv_k + a_q * z, min_hs)
-
-            if bid_active:
+            remaining = dt
+            log_remaining = log_dt
+            draw_bid, draw_ask = float(u_bid[t]), float(u_ask[t])
+            interval_rng = None
+            while True:
+                reservation_s = fair_s - 2.0 * a_q * q
                 bid_s = reservation_s - half_spread
-                delta_bid = s_t - bid_s
-                p_bid = _safe_arrival_prob(delta_bid, arr_rate, k_int, dt)
-                if float(u_bid[t]) < p_bid:
+                ask_s = reservation_s + half_spread
+                bid_wait = (
+                    _log_arrival_wait(draw_bid, s_t - bid_s, log_rate, k_int)
+                    if q + z <= q_max + eps else inf
+                )
+                ask_wait = (
+                    _log_arrival_wait(draw_ask, ask_s - s_t, log_rate, k_int)
+                    if q - z >= -q_max - eps else inf
+                )
+                log_wait = min(bid_wait, ask_wait)
+                if log_wait >= log_remaining:
+                    break
+                next_remaining = remaining - exp(log_wait)
+                if interval_rng is not None and next_remaining == remaining:
+                    raise ValueError("Arrival intensity is too high to advance execution time")
+                remaining = next_remaining
+
+                if bid_wait <= ask_wait:
                     q += z
                     cash -= z * bid_s
                     n_buys += 1
-
-            if ask_active:
-                ask_s = reservation_s + half_spread
-                delta_ask = ask_s - s_t
-                p_ask = _safe_arrival_prob(delta_ask, arr_rate, k_int, dt)
-                if float(u_ask[t]) < p_ask:
+                else:
                     q -= z
                     cash += z * ask_s
                     n_sells += 1
+
+                if remaining <= 0.0:
+                    break
+                # Exponential clocks are memoryless; restart them at the new quotes.
+                if interval_rng is None:
+                    interval_rng = np.random.default_rng(interval_seeds[t])
+                draw_bid, draw_ask = interval_rng.random(2)
+                log_remaining = log(remaining)
 
             inventory_path[t + 1] = q
             cash_path[t + 1] = cash
@@ -295,6 +316,7 @@ class AMMBacktester:
         initial_inventory: float = 0.0,
     ) -> dict[StrategyName, BacktestResult]:
         """Compare les 3 stratégies sur une même série (ex: historique réel EURC) avec flux appariés."""
+        initial_inventory = self._validate_initial_inventory(initial_inventory)
         s = np.asarray(s_series, dtype=np.float64)
         n_intervals = len(s) - 1
         rng = np.random.default_rng(seed)
@@ -306,6 +328,7 @@ class AMMBacktester:
                 s_series=s,
                 dt=dt,
                 strategy=name,
+                seed=seed,
                 initial_inventory=initial_inventory,
                 u_hat_override=u_hat if name == "kalman_ou" else None,
                 uniform_draws=draws,
@@ -333,6 +356,7 @@ class AMMBacktester:
         rng = np.random.default_rng(seed + 10_000)
         u_bids = rng.random((n_paths, n_steps))
         u_asks = rng.random((n_paths, n_steps))
+        continuation_seeds = rng.integers(0, 2**64, size=n_paths, dtype=np.uint64)
 
         kalman_filter = NestedOUFilter(self.policy.dynamics, dt)
         per_strategy_results: dict[StrategyName, list[BacktestResult]] = {
@@ -349,6 +373,7 @@ class AMMBacktester:
                     s_series=s_i,
                     dt=dt,
                     strategy=name,
+                    seed=int(continuation_seeds[i]),
                     u_hat_override=u_hat_i if name == "kalman_ou" else None,
                     uniform_draws=draws_i,
                 )

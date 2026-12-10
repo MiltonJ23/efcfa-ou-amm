@@ -114,3 +114,14 @@ def test_kalman_rigid_peg_degenerate_case() -> None:
     assert np.all(res.u_hat == 0.0)
     assert np.all(res.p_var == 0.0)
     assert np.all(res.gains == 0.0)
+
+def test_kalman_small_updates_do_not_freeze_covariance() -> None:
+    params = NestedOUParams(kappa=2.0, eta=1.0, sigma=0.02, nu=1e-7)
+    kf = NestedOUFilter(params, dt=0.01)
+    s = np.zeros(200)
+    batch = kf.filter(s, init_stationary=False)
+    kf.reset(s[0], init_stationary=False)
+    streaming = np.array([kf.step(obs)[1] for obs in s[1:]])
+
+    assert batch.p_var[-1] > 10 * batch.p_var[1]
+    np.testing.assert_allclose(batch.p_var[1:], streaming, rtol=1e-14, atol=0)

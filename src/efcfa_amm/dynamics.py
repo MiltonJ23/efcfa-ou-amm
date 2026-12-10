@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import ceil, exp, expm1, ldexp, log2
 import numpy as np
 from scipy.linalg import expm, solve_continuous_lyapunov
 
@@ -74,26 +75,52 @@ class NestedOUSimulator:
         self.params = params
 
     def discretize(self,dt:float) -> tuple[np.ndarray,np.ndarray]:
-        """ Compute the exacts matrixes (A_d,Q_d) on step dt through Van Loan method
-
-         Z_{k+1} = A_d @ Z_k + eps_k, eps_k ~ N(0, Q_d)"""
-        if dt <= 0.0 :
-            raise ValueError(f"dt must be strictly positive (received {dt}) ")
+        """Compute the exact transition and innovation covariance over dt."""
+        if not np.isfinite(dt) or dt <= 0.0:
+            raise ValueError(f"dt must be finite and strictly positive (received {dt})")
 
         A = self.params.drift_matrix()
-        G = self.params.diffusion_covariance()
+        drift_scale = self.params.kappa * dt
+        if not np.isfinite(drift_scale):
+            raise ValueError("OU discretization requires finite kappa * dt")
 
-        # let's build the Van Loan Matrix
-        M = np.zeros((4, 4), dtype=np.float64)
-        M[:2, :2] = -A
-        M[:2, 2:] = G
-        M[2:, 2:] = A.T
+        # Van Loan includes exp(-A * dt), which grows on coarse steps.
+        # Compute a short step, then compose two independent steps per doubling.
+        doublings = ceil(log2(drift_scale)) if drift_scale > 1.0 else 0
+        short_dt = ldexp(dt, -doublings)
+        try:
+            with np.errstate(over="raise", invalid="raise"):
+                M = np.zeros((4, 4), dtype=np.float64)
+                M[:2, :2] = -A * short_dt
+                M[:2, 2:] = self.params.diffusion_covariance() * short_dt
+                M[2:, 2:] = A.T * short_dt
+                if not np.all(np.isfinite(M)):
+                    raise FloatingPointError
 
-        E = expm(M * dt)
-        A_d = E[2:, 2:].T
-        Q_d = A_d @ E[:2, 2:]
+                E = expm(M)
+                A_d = E[2:, 2:].T
+                Q_d = A_d @ E[:2, 2:]
+                if doublings:
+                    kappa, eta = self.params.kappa, self.params.eta
+                    gap = kappa - eta
+                    for level in range(doublings + 1):
+                        step_dt = ldexp(dt, level - doublings)
+                        slow_decay = exp(-eta * step_dt)
+                        # Recompute the transition to avoid amplifying roundoff
+                        # in the slow decay when the short step is very small.
+                        A_d = np.array([
+                            [exp(-kappa * step_dt),
+                             slow_decay * (kappa / gap) * -expm1(-gap * step_dt)],
+                            [0.0, slow_decay],
+                        ])
+                        if level < doublings:
+                            Q_d = Q_d + A_d @ Q_d @ A_d.T
+                Q_d = 0.5 * Q_d + 0.5 * Q_d.T
+        except (FloatingPointError, OverflowError) as exc:
+            raise ValueError("OU discretization overflowed for the supplied parameters and dt") from exc
 
-        Q_d = 0.5 * (Q_d + Q_d.T)
+        if not (np.all(np.isfinite(A_d)) and np.all(np.isfinite(Q_d))):
+            raise ValueError("OU discretization produced a nonfinite transition or covariance")
         return A_d, Q_d
 
     def simulate(

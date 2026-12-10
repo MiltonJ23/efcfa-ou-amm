@@ -93,3 +93,31 @@ def test_rigid_peg_degenerate_case() -> None:
     S_paths, U_paths = sim.simulate(dt=1 / 365, n_steps=100, n_paths=50, z0=(0.005, 0.0), seed=7)
     assert np.all(U_paths == 0.0)
     assert np.std(S_paths[:, -1]) > 0.0
+
+def test_coarse_step_preserves_stationary_covariance() -> None:
+    params = NestedOUParams(kappa=1_000.0, eta=0.8, sigma=0.025, nu=0.012, rho=-0.2)
+    transition, covariance = NestedOUSimulator(params).discretize(1.0)
+    stationary = params.stationary_covariance()
+
+    assert transition[1, 1] == pytest.approx(np.exp(-params.eta))
+    assert np.all(np.linalg.eigvalsh(covariance) >= 0.0)
+    np.testing.assert_allclose(
+        transition @ stationary @ transition.T + covariance, stationary, rtol=1e-11, atol=0,
+    )
+
+
+def test_coarse_step_resolves_slow_mode_with_very_fast_mean_reversion() -> None:
+    params = NestedOUParams(kappa=1e20, eta=0.8, sigma=0.025, nu=0.012)
+    transition, covariance = NestedOUSimulator(params).discretize(1.0)
+    slow_variance = params.nu**2 * -np.expm1(-2 * params.eta) / (2 * params.eta)
+
+    assert transition[1, 1] == pytest.approx(np.exp(-params.eta), rel=1e-12)
+    assert covariance[1, 1] == pytest.approx(slow_variance, rel=1e-12)
+    assert np.all(np.isfinite(covariance))
+
+
+@pytest.mark.parametrize("dt", [np.nan, np.inf])
+def test_discretize_rejects_nonfinite_steps(dt) -> None:
+    sim = NestedOUSimulator(NestedOUParams(kappa=50.0, eta=2.0, sigma=0.02, nu=0.01))
+    with pytest.raises(ValueError, match="dt must be finite"):
+        sim.discretize(dt)

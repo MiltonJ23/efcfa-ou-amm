@@ -3,8 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
 
-from scipy.signal import lfilter
-
 from efcfa_amm.dynamics import NestedOUParams, NestedOUSimulator
 
 
@@ -137,8 +135,7 @@ class NestedOUFilter:
         a22_sq = a22 ** 2
         a22_a12 = a22 * a12
 
-        # Phase transitoire jusqu'à convergence de l'équation de Riccati (P_k -> P_inf)
-        steady_idx = n - 1
+        # Recurse the covariance at every step, as in the streaming filter.
         for k in range(n - 1):
             u_curr = u_hat[k]
             p_curr = p_var[k]
@@ -158,31 +155,6 @@ class NestedOUFilter:
             innovations[k] = err
             innovation_vars[k] = f_k
             gains[k] = k_gain
-
-            if abs(p_next - p_curr) <= 1e-15 * max(1.0, p_next):
-                steady_idx = k + 1
-                break
-
-        # Phase stationnaire vectorisée en C via lfilter
-        if steady_idx < n - 1:
-            p_inf = p_var[steady_idx]
-            f_inf = a12_sq * p_inf + q11
-            k_inf = (a22_a12 * p_inf + q12) / f_inf
-            beta = a22 - k_inf * a12
-
-            s_tail = s[steady_idx:]
-            b = np.array([k_inf, -k_inf * a11], dtype=np.float64)
-            a = np.array([1.0, -beta], dtype=np.float64)
-            zi = np.array([u_hat[steady_idx] - k_inf * s_tail[0]], dtype=np.float64)
-
-            u_tail, _ = lfilter(b, a, s_tail, zi=zi)
-            u_hat[steady_idx:] = u_tail
-            p_var[steady_idx:] = p_inf
-
-            s_preds = a11 * s[steady_idx:-1] + a12 * u_hat[steady_idx:-1]
-            innovations[steady_idx:] = s[steady_idx + 1:] - s_preds
-            innovation_vars[steady_idx:] = f_inf
-            gains[steady_idx:] = k_inf
 
         ll -= 0.5 * float(
             np.sum(np.log(2.0 * np.pi) + np.log(innovation_vars) + (innovations ** 2) / innovation_vars)

@@ -131,7 +131,7 @@ def main() -> None:
     print(f"lambda_0/côté   : {lambda_side_yr:,.0f} /an | Volume médian: {trades['volume'].median():.1f} EURC")
 
     # 2) Reconstruction des barres 1h et 15m depuis les trades
-    trades_1h = resample_trades(trades, freq="1h")
+    trades_1h = resample_trades(trades, freq="1h").dropna(subset=["close"])
     trades_15m = align_regular_grid(resample_trades(trades, freq="15min"), freq="15min")
 
     # 3) Fusion Q3 (juil-sept) + Trades 1h (sept-déc) — priorité aux trades sur le chevauchement de septembre
@@ -142,7 +142,7 @@ def main() -> None:
     merged_1h = align_regular_grid(merged_1h, freq="1h")
 
     # Vérification de cohérence sur le mois de septembre (chevauchement Q3 vs Trades)
-    overlap = q3_1h.index.intersection(trades_1h.dropna(subset=["close"]).index)
+    overlap = q3_1h.index.intersection(trades_1h.index)
     if len(overlap) > 0:
         diff_bps = (np.log(trades_1h.loc[overlap, "close"]) - np.log(q3_1h.loc[overlap, "close"])).abs() * 1e4
         print(f"\nCohérence chevauchement sept. ({len(overlap)} h) : écart médian = {diff_bps.median():.3f} bps, max = {diff_bps.max():.3f} bps")
