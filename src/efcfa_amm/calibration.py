@@ -70,8 +70,10 @@ class NestedOUCalibrator:
         sigma_base = float(np.sqrt(max(np.var(ds) / self.dt, 1e-12)))
 
         candidates: list[np.ndarray] = []
-        for eta_guess in (2.0, 10.0):
-            for kappa_guess in (40.0, 150.0):
+        for eta_guess in (5.0, 40.0, 200.0):
+            for kappa_guess in (150.0, 1_500.0, 8_000.0):
+                if kappa_guess <= eta_guess * 2.0:
+                    continue
                 var_u_guess = max(var_s - (sigma_base**2) / (2.0 * kappa_guess), 0.2 * var_s)
                 nu_guess = float(np.sqrt(2.0 * eta_guess * var_u_guess))
 
@@ -195,10 +197,10 @@ class NestedOUCalibrator:
             raise ValueError("s_series doit contenir au moins 20 observations 1D.")
 
         bounds = [
-            (-6.0, 5.0),     # ln(eta)
-            (-3.0, 8.0),     # ln(kappa - eta)
-            (-14.0, 2.0),    # ln(sigma)
-            (-14.0, 2.0),    # ln(nu)
+            (-6.0, 7.0),  # ln(eta) : jusqu'à ~1 096 /an
+            (-3.0, 11.5),  # ln(kappa - eta) : jusqu'à ~98 700 /an (demi-vie ~4 min)
+            (-14.0, 2.0),  # ln(sigma)
+            (-14.0, 2.0),  # ln(nu)
         ]
 
         candidates = self._build_initial_candidates(s)
